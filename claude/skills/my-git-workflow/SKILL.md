@@ -79,6 +79,8 @@ gh pr create --draft --title "feat: add feature" --body "$(cat <<'EOF'
 
 ## Test plan
 - [ ] ...
+
+Closes #123
 EOF
 )"
 
@@ -93,6 +95,19 @@ gh issue view 123
 
 - `gh pr create --draft` を常に使用
 - ユーザーが明示的に「draft 不要」「ready で」と指示した場合のみ通常 PR
+
+### Issue 対応の PR は Development 欄に紐付ける
+
+Issue を対応する PR では、PR 本文に closing keyword を書いて Issue を Development 欄に紐付ける。
+`gh pr create` に紐付け用のフラグは無いので、本文に書くのが唯一の手段。
+
+- Issue をすべて対応する PR: 本文に `Closes #123`（別リポジトリの Issue は `Closes owner/repo#123`）
+  - 複数あれば 1 件ずつ書く（`Closes #1, #2` ではなく `Closes #1` と `Closes #2`）
+  - マージで Issue が自動で close される
+- Issue の一部だけを対応する PR: `Refs #123` と書き、紐付けない（マージで close させないため）
+- 作業中の Issue は、ブランチ名・ユーザーの指示・コミットメッセージから判断する。判断できなければ紐付けない
+- ベースがデフォルトブランチ以外の PR では keyword を書いても紐付かない。その場合は PR 作成後にユーザーへ伝える
+- 作成後に `gh pr view --json closingIssuesReferences` で紐付いたことを確認する
 
 ## ブランチ操作
 
