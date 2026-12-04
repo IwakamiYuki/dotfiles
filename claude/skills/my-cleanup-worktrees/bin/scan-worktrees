@@ -7,6 +7,7 @@
 #
 # 判定は worktree の HEAD SHA で行い、ブランチ名・ディレクトリ名（命名規則）には依存しない。
 #   1. gh: HEAD を含む PR が merged かつ head.sha == HEAD（squash / rebase merge も検知できる）
+#      または、同名ブランチの merged PR があり HEAD が既定ブランチの祖先（merge 後に HEAD が進んだ場合）
 #   2. git: HEAD が既定ブランチの merge commit の第 2 親（gh が使えない場合のフォールバック）
 # どちらも「HEAD の内容は merge 済み」を意味するため、未 push コミットの確認は不要
 
@@ -45,10 +46,27 @@ if [ "$USE_GH" = 0 ]; then
   MERGED_SECOND_PARENTS=$(git rev-list --merges --parents -n "$FALLBACK_SCAN_LIMIT" "$DEFAULT_REF" | awk '{print $3}')
 fi
 
-# HEAD SHA → 一致した merged PR の JSON（無ければ空）
+# HEAD SHA → 一致した merged PR の JSON（無ければ空）。判定は 2 段階:
+#   1. PR の head.sha == HEAD（squash / rebase merge でも成立）
+#   2. PR の head.ref がブランチ名と一致し、かつ HEAD が既定ブランチの祖先
+#      （merge 後に main を取り込む・merge commit まで進める等で HEAD が PR head からずれたケース）
+#      HEAD が既定ブランチに含まれるので内容は merge 済み。ブランチ名の一致を求めるのは、
+#      既定ブランチ上のコミットから切っただけの新規ブランチを誤検知しないため
 detect_pr() {
-  gh api "repos/{owner}/{repo}/commits/$1/pulls" 2>/dev/null \
-    | jq -c --arg sha "$1" 'if type == "array" then [.[] | select(.merged_at != null and .head.sha == $sha)] | first // empty | {number, url: .html_url} else empty end'
+  local sha="$1" prs
+  prs=$(gh api "repos/{owner}/{repo}/commits/$sha/pulls" 2>/dev/null) || return 0
+  jq -c --arg sha "$sha" \
+    'if type == "array" then [.[] | select(.merged_at != null and .head.sha == $sha)] | first // empty | {number, url: .html_url} else empty end' <<<"$prs"
+}
+
+# 2 段階目: HEAD が既定ブランチの祖先で、同名ブランチから merge された PR を返す
+detect_pr_by_branch() {
+  local sha="$1" branch="$2"
+  [ -n "$branch" ] || return 0
+  git merge-base --is-ancestor "$sha" "$DEFAULT_REF" 2>/dev/null || return 0
+  gh api "repos/{owner}/{repo}/commits/$sha/pulls" 2>/dev/null \
+    | jq -c --arg ref "$branch" \
+      'if type == "array" then [.[] | select(.merged_at != null and .head.ref == $ref)] | first // empty | {number, url: .html_url} else empty end'
 }
 
 process() {
@@ -60,6 +78,7 @@ process() {
   if [ "$USE_GH" = 1 ]; then
     local found
     found=$(detect_pr "$head")
+    [ -z "$found" ] && found=$(detect_pr_by_branch "$head" "$branch")
     if [ -n "$found" ]; then via="gh"; pr="$found"; fi
   elif [ "$head" != "$DEFAULT_TIP" ] && grep -qx "$head" <<<"$MERGED_SECOND_PARENTS"; then
     via="git"

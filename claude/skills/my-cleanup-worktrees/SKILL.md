@@ -16,6 +16,7 @@ merge 済みの worktree を検知 → 一覧提示 → 一括承認 → 削除�
 
 - 検知は worktree の **HEAD SHA** で行い、ブランチ名・ディレクトリ名（命名規則）には依存しない。手動作成の worktree や、後からリネームしたブランチも対象になる
   - `gh`: HEAD を含む PR が merged かつ `head.sha == HEAD`。squash / rebase merge も検知できる
+    - 上記に外れても、同名ブランチ（`head.ref == ブランチ名`）の merged PR があり、HEAD が既定ブランチの祖先なら対象にする（merge 後に HEAD が merge commit まで進んだ worktree 向け）
   - `git`（`gh` が使えない場合のフォールバック）: HEAD が既定ブランチの merge commit の第 2 親。squash / rebase merge は検知できない
 - どちらも「HEAD の内容は merge 済み」なので、未 push コミットの確認は不要
 - 未コミットの変更があってもスキップしない。`create-worktree` が untracked / ignored ファイルをコピーするため、ほぼ全 worktree に何かしら残っている。代わりに承認時に件数を見せる
