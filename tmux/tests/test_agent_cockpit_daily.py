@@ -33,6 +33,7 @@ class CockpitDailyTest(unittest.TestCase):
             AGENT_DAILY_CODEX_SESSIONS=os.path.join(self.dir, "codex"),
             AGENT_DAILY_TITLE_DIR=os.path.join(self.dir, "titles"),
             AGENT_DAILY_NO_TMUX="1",
+            AGENT_DAILY_TIMELINE_CACHE=os.path.join(self.dir, "timeline-cache.json"),  # 本物のキャッシュを書き換えない
             AGENT_CALENDAR_ICALBUDDY=os.path.join(self.dir, "fake-icalbuddy"),
             AGENT_CALENDAR_CACHE=os.path.join(self.dir, "calendar-cache.txt"),
         )

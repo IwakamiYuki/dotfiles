@@ -3,6 +3,7 @@
 偽の icalBuddy（決まった出力を返すスクリプト）を使うので、本物のカレンダーには触れない。
 偽の icalBuddy は、受け取った引数も記録する（-n や -ea が渡っていないかの確認用）。
 """
+import json
 import os
 import shutil
 import subprocess
@@ -39,7 +40,8 @@ class CalendarTest(unittest.TestCase):
         return path
 
     def run_script(self, icalbuddy, *args, env=None):
-        e = dict(os.environ, AGENT_CALENDAR_ICALBUDDY=icalbuddy, AGENT_CALENDAR_CACHE=self.cache, PYTHONDONTWRITEBYTECODE="1")
+        e = dict(os.environ, AGENT_CALENDAR_ICALBUDDY=icalbuddy, AGENT_CALENDAR_CACHE=self.cache, PYTHONDONTWRITEBYTECODE="1",
+                 AGENT_CALENDAR_TIMELINE_CMD="false")  # 本物の ~/.claude を読まない
         e.update(env or {})
         return subprocess.run([SCRIPT, *args], capture_output=True, text=True, env=e)
 
@@ -163,6 +165,71 @@ class CalendarTest(unittest.TestCase):
         proc = self.run_script(self.fake_icalbuddy(self.block(1, "10:00", "11:00", "朝会")), "--stdout")
         self.assertIn("E|", proc.stdout)
         self.assertFalse(os.path.exists(self.cache))
+
+    # ---- 「作業」の列: 今日の Claude Code / Codex の活動を、予定と同じ時間軸に並べる ----
+
+    def fake_timeline(self, spans, code=0):
+        """spans = [(agent, repo, title, 開始 HH:MM, 終了 HH:MM)]（今日）を返す偽の tmux-agent-daily。受け取った引数も記録する。"""
+        data = [{"agent": a, "repo": r, "title": t, "start": stamp(0, s)[1], "end": stamp(0, e)[1]} for a, r, t, s, e in spans]
+        out = os.path.join(self.dir, "timeline.json")
+        with open(out, "w") as f:
+            json.dump(data, f)
+        path = os.path.join(self.dir, "fake-timeline")
+        self.timeline_args = os.path.join(self.dir, "timeline.args")
+        with open(path, "w") as f:
+            f.write(f'#!/bin/sh\necho "$@" > {self.timeline_args}\ncat {out}\nexit {code}\n')
+        os.chmod(path, 0o755)
+        return path
+
+    @staticmethod
+    def gutter_row(screen, hhmm):
+        """時刻の欄が hhmm の行(見出しの「空き 10:00-…」などには当たらない)。"""
+        return next(l for l in screen.splitlines() if l.startswith(hhmm))
+
+    def work_grid(self, spans, now="12:00", width=140, **kw):
+        today = stamp(0, "00:00")[0]
+        return self.run_script(self.fake_icalbuddy(""), "--agenda", "--color", "never", "--width", str(width), "--height", "44",
+                               env={"AGENT_CALENDAR_NOW": f"{today} {now}", "AGENT_CALENDAR_TIMELINE_CMD": self.fake_timeline(spans, **kw)}).stdout
+
+    def test_作業の列_セッションを時間軸に置き_稼働の合計とリポジトリごとの時間を出す(self):
+        screen = self.work_grid([("Claude", "dotfiles", "sidebar の改善", "10:00", "10:40"), ("Codex", "mimi", "調査", "11:00", "11:20")])
+        self.assertIn("作業", screen)
+        self.assertIn("稼働 1h", screen)  # 40 分 + 20 分
+        self.assertIn("dotfiles 40m", screen)
+        self.assertIn("mimi 20m", screen)
+        self.assertIn("■Claude", screen)
+        self.assertIn("sidebar の改善", self.gutter_row(screen, "10:00"))  # 開始の時刻の行にタイトル
+        self.assertIn("dotfiles 10:00-10:40", screen)
+        self.assertIn("調査", self.gutter_row(screen, "11:00"))
+
+    def test_作業の列_今日の_0時を起点に取得する(self):
+        self.work_grid([("Claude", "dotfiles", "x", "10:00", "10:10")])
+        args = self.read(self.timeline_args).split()
+        self.assertEqual(args[0], "--timeline")
+        self.assertEqual(int(args[2]), stamp(0, "00:00")[1])
+
+    def test_作業の列_作業が無ければ_まだありません(self):
+        self.assertIn("まだありません", self.work_grid([]))
+
+    def test_作業の列_幅が足りなければ出さない(self):
+        self.assertNotIn("作業", self.work_grid([("Claude", "dotfiles", "x", "10:00", "10:10")], width=90))
+
+    def test_作業の列_取得できなければ出さない_予定は出る(self):
+        today = stamp(0, "00:00")[0]
+        out = self.block(0, "13:00", "14:00", "共有会")
+        screen = self.run_script(self.fake_icalbuddy(out), "--agenda", "--color", "never", "--width", "140", "--height", "44",
+                                 env={"AGENT_CALENDAR_NOW": f"{today} 12:00", "AGENT_CALENDAR_TIMELINE_CMD": self.fake_timeline([], code=1)}).stdout
+        self.assertNotIn("作業", screen)
+        self.assertIn("共有会", screen)
+
+    def test_作業の列_勤務時間の外の作業も_時間軸を広げて出す(self):
+        screen = self.work_grid([("Claude", "obsidian", "深夜の作業", "01:10", "01:30")])
+        self.assertIn("深夜の作業", self.gutter_row(screen, "01:00"))
+
+    def test_作業の列_同じ時間の作業は_横に並ぶ(self):
+        screen = self.work_grid([("Claude", "a", "ひとつめ", "10:00", "10:30"), ("Codex", "b", "ふたつめ", "10:10", "10:40")])
+        row = self.row(screen, "ひとつめ")
+        self.assertIn("ふたつめ", row)  # 同じ行に、2 つ並ぶ
 
     # ---- 今日の予定の画面(--agenda): cockpit の右の枠 ----
 

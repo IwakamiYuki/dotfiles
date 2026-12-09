@@ -479,5 +479,116 @@ class CliTest(TmpCase):
         self.assertIn("AGENT_DAILY_DIR", r.stderr)
 
 
+def iso(hour, minute, day=15):
+    """ローカル時刻 → トランスクリプトの timestamp（UTC の ISO 8601）。"""
+    return dt.datetime(2026, 10, day, hour, minute).astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+class TimelineTest(TmpCase):
+    """--timeline: セッションの活動の時間帯（間が 15 分以内ならつなぐ）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.cache = self.root / "timeline.json"
+
+    def claude_log(self, sid, stamps, cwd="/nonexistent/proj", title="作業A", mtime=None, kinds=None):
+        recs = [{"type": "ai-title", "aiTitle": title, "sessionId": sid}]
+        for i, (h, m) in enumerate(stamps):
+            recs.append({"type": (kinds or ["user", "assistant"])[i % 2], "cwd": cwd, "timestamp": iso(h, m)})
+        write_jsonl(self.claude / "p" / f"{sid}.jsonl", recs, mtime or epoch(23, 0))
+
+    def timeline(self, since=None, now=NOW):
+        since = epoch(0, 0) if since is None else since
+        return ad.collect_timeline(self.claude, self.codex, since, now, self.titles, self.cache)
+
+    def test_間が空かないやり取りは_1つの時間帯になる(self):
+        self.claude_log("s1", [(10, 0), (10, 10), (10, 20), (10, 30)])
+        [span] = self.timeline()
+        self.assertEqual((span["start"], span["end"]), (epoch(10, 0), epoch(10, 30)))
+        self.assertEqual((span["agent"], span["title"]), ("Claude", "作業A"))
+
+    def test_間が15分を超えて空けば_別の時間帯になる(self):
+        self.claude_log("s1", [(10, 0), (10, 10), (12, 0), (12, 5)])
+        spans = self.timeline()
+        self.assertEqual([(s["start"], s["end"]) for s in spans], [(epoch(10, 0), epoch(10, 10)), (epoch(12, 0), epoch(12, 5))])
+        self.assertEqual({s["title"] for s in spans}, {"作業A"})
+
+    def test_やり取りでないレコードの時刻は数えない(self):
+        self.claude_log("s1", [(10, 0), (10, 5)])
+        path = self.claude / "p" / "s1.jsonl"
+        with open(path, "a") as fh:  # 自動で付く添付や snapshot は、人や Agent の活動ではない
+            fh.write(json.dumps({"type": "attachment", "timestamp": iso(10, 14)}) + "\n")
+            fh.write(json.dumps({"type": "file-history-snapshot", "snapshot": {"timestamp": iso(10, 14)}}) + "\n")
+        os.utime(path, (epoch(23, 0), epoch(23, 0)))
+        [span] = self.timeline()
+        self.assertEqual(span["end"], epoch(10, 5))
+
+    def test_起点より前に終わった時間帯は出さない(self):
+        self.claude_log("s1", [(8, 0), (8, 10), (13, 0), (13, 10)])
+        [span] = self.timeline(since=epoch(12, 0))
+        self.assertEqual(span["start"], epoch(13, 0))
+
+    def test_名前の無いセッションは出さない(self):
+        self.claude_log("s1", [(10, 0), (10, 5)], title="")
+        self.assertEqual(self.timeline(), [])
+
+    def test_リポジトリ名はセッションの_cwd_から求める(self):
+        self.claude_log("s1", [(10, 0), (10, 5)], cwd="/nonexistent/myproject")
+        self.assertEqual(self.timeline()[0]["repo"], "myproject")
+
+    def test_Codex_は全レコードの時刻を使い_非対話の実行は除く(self):
+        for name, source in (("a", "cli"), ("b", "exec")):
+            meta = {"timestamp": iso(14, 0), "type": "session_meta", "payload": {"cwd": "/nonexistent/cx", "source": source, "originator": "codex_exec" if source == "exec" else "codex_cli"}}
+            msg = {"timestamp": iso(14, 8), "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"質問{name}"}]}}
+            write_jsonl(self.codex / "2026" / "10" / "15" / f"rollout-{name}.jsonl", [meta, msg], epoch(23, 0))
+        [span] = self.timeline()
+        self.assertEqual((span["agent"], span["title"], span["repo"]), ("Codex", "質問a", "cx"))
+        self.assertEqual((span["start"], span["end"]), (epoch(14, 0), epoch(14, 8)))
+
+    def test_伸びた分だけ読み足す_書きかけの行は次回に回す(self):
+        self.claude_log("s1", [(10, 0), (10, 5)])
+        path = self.claude / "p" / "s1.jsonl"
+        self.assertEqual(self.timeline()[0]["end"], epoch(10, 5))
+        calls = []
+        real = ad.scan_spans
+        ad.scan_spans = lambda p, off, spans, agent: calls.append(off) or real(p, off, spans, agent)
+        self.addCleanup(setattr, ad, "scan_spans", real)
+        with open(path, "a") as fh:
+            fh.write(json.dumps({"type": "assistant", "timestamp": iso(10, 12)}) + "\n")
+            fh.write('{"type": "user", "timestamp": "' + iso(10, 20)[:10])  # 書きかけ（改行なし）
+        os.utime(path, (epoch(23, 1), epoch(23, 1)))
+        self.assertEqual(self.timeline()[0]["end"], epoch(10, 12))
+        self.assertGreater(calls[0], 0)  # 先頭から読み直していない
+        with open(path, "a") as fh:
+            fh.write(iso(10, 20)[10:] + '"}\n')
+        os.utime(path, (epoch(23, 2), epoch(23, 2)))
+        self.assertEqual(self.timeline()[0]["end"], epoch(10, 20))
+
+    def test_大きさの変わらないファイルは読み直さない(self):
+        self.claude_log("s1", [(10, 0), (10, 5)])
+        self.timeline()
+        calls = []
+        real = ad.scan_spans
+        ad.scan_spans = lambda *a: calls.append(a) or real(*a)
+        self.addCleanup(setattr, ad, "scan_spans", real)
+        self.timeline()
+        self.assertEqual(calls, [])
+
+    def test_キャッシュは本人だけが読める(self):
+        self.claude_log("s1", [(10, 0), (10, 5)])
+        self.timeline()
+        self.assertEqual(self.cache.stat().st_mode & 0o777, 0o600)
+
+    def test_コマンドは_JSON_を出す(self):
+        self.claude_log("s1", [(10, 0), (10, 5)])
+        env = dict(os.environ, AGENT_DAILY_CLAUDE_PROJECTS=str(self.claude), AGENT_DAILY_CODEX_SESSIONS=str(self.codex),
+                   AGENT_DAILY_TITLE_DIR=str(self.titles), AGENT_DAILY_TIMELINE_CACHE=str(self.cache), AGENT_DAILY_NOW="2026-10-15 16:57",
+                   AGENT_DAILY_NO_TMUX="1", PYTHONDONTWRITEBYTECODE="1")
+        out = subprocess.run([str(SCRIPT), "--timeline", "--since", str(epoch(0, 0))], capture_output=True, text=True, env=env)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        [span] = json.loads(out.stdout)
+        self.assertEqual(span["title"], "作業A")
+
+
 if __name__ == "__main__":
     unittest.main()

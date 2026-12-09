@@ -26,9 +26,15 @@ Obsidian の設定から求めるとき: `~/Library/Application Support/obsidian
   - 時刻はセッションの最終更新（ファイルの mtime）。開始時刻ではない。
   - リポジトリ名は cwd の git から求める（worktree は本体のリポジトリにまとまる）。git 管理外は cwd の末尾。
 
+--timeline: 今日（--since で変えられる）動いたセッションの「活動の時間帯」を JSON で出す（予定表 tmux-agent-calendar --agenda の「作業」の列が使う）。
+  トランスクリプトの user / assistant（Codex は全レコード）の時刻を、間が 15 分以内のものでつないで 1 つの時間帯にする。
+  同じセッションでも、間が空けば（昼休みなど）別の時間帯になる。Daily の画面と違い、最終更新だけでなく、いつからいつまで動いていたかが分かる。
+  トランスクリプトは数 MB あるので、ファイルごとに「読み終えた位置・時間帯・名前」をキャッシュ（AGENT_DAILY_TIMELINE_CACHE。既定 /tmp/tmux-agent-daily-timeline.json）し、
+  伸びた分だけ読む。
+
 環境変数（主にテスト用）: AGENT_DAILY_NOW（"YYYY-MM-DD HH:MM"）、AGENT_DAILY_CLAUDE_PROJECTS、AGENT_DAILY_CODEX_SESSIONS、
   AGENT_DAILY_TITLE_DIR（statusline の /tmp/claude-title-<sid>.txt を探す場所）、AGENT_DAILY_NO_TMUX=1（tmux の option を見ない）、
-  AGENT_DAILY_OBSIDIAN_CONFIG（obsidian.json のパス）
+  AGENT_DAILY_OBSIDIAN_CONFIG（obsidian.json のパス）、AGENT_DAILY_TIMELINE_CACHE
 """
 
 from __future__ import annotations
@@ -54,6 +60,10 @@ HEAD_LINES = 200  # cwd や最初のユーザー発言は先頭近くにある
 SECTION_HEADING = "## やったこと"
 UNKNOWN_REPO = "(不明)"
 GIT_TIMEOUT_SEC = 2
+WORK_GAP_SEC = 15 * 60  # --timeline: 活動の間がこれ以内なら 1 つの時間帯につなぐ
+TIMELINE_CACHE = "/tmp/tmux-agent-daily-timeline.json"
+ACTIVE_RECORD = re.compile(r'"type":\s*"(?:user|assistant)"')  # Claude のトランスクリプトで、やり取りを表すレコード
+STAMP = re.compile(r'"timestamp":\s*"([^"]+)"')
 DONE_MAX_LINES = 8  # --height のとき、ノートの「やったこと」を出す最大行数
 
 # 経過時間の段階（sidebar の USAGE 欄と同じ色の意味: 緑 = 余裕 / 黄 = 注意 / 赤 = 警告）
@@ -323,6 +333,101 @@ def build_report(daily_dir: Path, now: dt.datetime, claude_dir: Path, codex_dir:
     return Report(now=now, note=note, since=since, groups=group_by_repo(sessions))
 
 
+# ---------------------------------------------------------------- 活動の時間帯(--timeline)
+def parse_stamp(text: str) -> float | None:
+    try:
+        return dt.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def scan_spans(path: Path, offset: int, spans: list[list[float]], agent: str) -> int:
+    """offset 以降の完結した行の時刻を、spans（[開始, 終了] のリスト）へつなぎ足す。読み終えた位置を返す。"""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(offset)
+            data = fh.read()
+    except OSError:
+        return offset
+    done = data.rfind(b"\n") + 1  # 書きかけの最終行は、次回に回す
+    for raw in data[:done].decode("utf-8", errors="replace").splitlines():
+        if agent == "Claude" and not ACTIVE_RECORD.search(raw):
+            continue
+        found = STAMP.search(raw)
+        t = parse_stamp(found.group(1)) if found else None
+        if t is None:
+            continue
+        if spans and t - spans[-1][1] <= WORK_GAP_SEC and spans[-1][0] - t <= WORK_GAP_SEC:
+            spans[-1][0], spans[-1][1] = min(spans[-1][0], t), max(spans[-1][1], t)
+        else:
+            spans.append([t, t])
+    return offset + done
+
+
+def timeline_files(claude_dir: Path, codex_dir: Path, since: float, now: dt.datetime) -> list[tuple[str, Path, os.stat_result]]:
+    files = []
+    for path in claude_dir.glob("*/*.jsonl"):
+        files.append(("Claude", path))
+    day = dt.datetime.fromtimestamp(since).date() - dt.timedelta(days=1)  # 日をまたいで続いたセッションも拾う
+    while day <= now.date():
+        for path in (codex_dir / f"{day:%Y}" / f"{day:%m}" / f"{day:%d}").glob("rollout-*.jsonl"):
+            files.append(("Codex", path))
+        day += dt.timedelta(days=1)
+    out = []
+    for agent, path in files:
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        if st.st_mtime > since:
+            out.append((agent, path, st))
+    return out
+
+
+def timeline_entry(agent: str, path: Path, size: int, old: dict, title_dir: Path, repos: dict[str, str]) -> dict:
+    """1 ファイルぶんのキャッシュ。伸びた分だけ読み足し、名前・リポジトリは更新のたびに取り直す。"""
+    if size < old.get("off", 0):
+        old = {}  # 書き直された
+    spans = old.get("spans", [])
+    off = scan_spans(path, old.get("off", 0), spans, agent)
+    if agent == "Claude":
+        title = claude_title(path.stem, read_tail_lines(path), title_dir)
+        cwd = next((str(rec["cwd"]) for rec in read_head(path) if rec.get("cwd")), "")
+        skip = False
+    else:
+        meta = next((rec.get("payload") or {} for rec in read_head(path, 1)), {})
+        skip = meta.get("source") == "exec" or meta.get("originator") == "codex_exec"  # 非対話の実行は作業ではない
+        title, cwd = ("" if skip else codex_first_prompt(path)), str(meta.get("cwd") or "")
+    return {"size": size, "off": off, "spans": spans, "agent": agent, "title": title, "cwd": cwd,
+            "repo": repo_name(cwd, repos), "skip": skip}
+
+
+def collect_timeline(claude_dir: Path, codex_dir: Path, since: float, now: dt.datetime, title_dir: Path, cache_path: Path) -> list[dict]:
+    """since 以降に動いたセッションの活動の時間帯。開始の早い順。"""
+    cache = load_json(cache_path)
+    fresh: dict[str, dict] = {}
+    repos: dict[str, str] = {}
+    out = []
+    for agent, path, st in timeline_files(claude_dir, codex_dir, since, now):
+        old = cache.get(str(path)) or {}
+        entry = old if old.get("size") == st.st_size and "spans" in old else timeline_entry(agent, path, st.st_size, old, title_dir, repos)
+        fresh[str(path)] = entry
+        if entry["skip"] or not entry["title"]:
+            continue
+        for start, end in entry["spans"]:
+            if end > since:
+                out.append({"agent": agent, "title": entry["title"], "repo": entry["repo"], "start": start, "end": end})
+    try:  # 読めなくなった（古くなった）ファイルのぶんは、ここで落ちる
+        tmp = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(fresh, fh, ensure_ascii=False)
+        os.replace(tmp, cache_path)
+    except OSError:
+        pass
+    return sorted(out, key=lambda x: (x["start"], x["end"]))
+
+
 # ---------------------------------------------------------------- 出力
 
 def render_markdown(report: Report) -> str:
@@ -452,11 +557,24 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--markdown", action="store_true", help="ノートに貼る箇条書きだけを出す")
     mode.add_argument("--print-dir", action="store_true", help="Daily Note のディレクトリだけを出す（決まらなければ終了コード 2）")
+    mode.add_argument("--timeline", action="store_true", help="今日動いたセッションの活動の時間帯を JSON で出す（予定表の「作業」の列が使う）")
+    parser.add_argument("--since", type=float, help="--timeline の起点（epoch 秒）。既定: 今日の 0 時")
     parser.add_argument("--dir", help="Daily Note のディレクトリ（既定: AGENT_DAILY_DIR → tmux の @agent_sidebar_daily_dir → Obsidian の設定）")
     parser.add_argument("--width", type=int, help="画面の幅（既定: 端末の幅）")
     parser.add_argument("--height", type=int, help="画面の行数。収まらない分は古い作業から省く（既定: 切り詰めない）")
     parser.add_argument("--color", choices=("auto", "always", "never"), default="auto")
     args = parser.parse_args(argv)
+
+    home = Path.home()
+    claude_dir = Path(os.environ.get("AGENT_DAILY_CLAUDE_PROJECTS") or home / ".claude" / "projects")
+    codex_dir = Path(os.environ.get("AGENT_DAILY_CODEX_SESSIONS") or home / ".codex" / "sessions")
+    title_dir = Path(os.environ.get("AGENT_DAILY_TITLE_DIR") or "/tmp")
+    if args.timeline:
+        now = current_time()
+        since = args.since if args.since is not None else dt.datetime.combine(now.date(), dt.time.min).timestamp()
+        cache = Path(os.environ.get("AGENT_DAILY_TIMELINE_CACHE") or TIMELINE_CACHE)
+        print(json.dumps(collect_timeline(claude_dir, codex_dir, since, now, title_dir, cache), ensure_ascii=False))
+        return 0
 
     daily_dir = resolve_daily_dir(args.dir)
     if daily_dir is None:
@@ -467,13 +585,7 @@ def main(argv: list[str] | None = None) -> int:
         print(daily_dir)
         return 0
 
-    home = Path.home()
-    report = build_report(
-        daily_dir, current_time(),
-        Path(os.environ.get("AGENT_DAILY_CLAUDE_PROJECTS") or home / ".claude" / "projects"),
-        Path(os.environ.get("AGENT_DAILY_CODEX_SESSIONS") or home / ".codex" / "sessions"),
-        Path(os.environ.get("AGENT_DAILY_TITLE_DIR") or "/tmp"),
-    )
+    report = build_report(daily_dir, current_time(), claude_dir, codex_dir, title_dir)
     if args.markdown:
         sys.stdout.write(render_markdown(report))
         return 0

@@ -16,6 +16,8 @@ icalBuddy が無い Mac では、何もしないで終わる（sidebar はカー
   tmux-agent-calendar                  取得して、キャッシュへ書く
   tmux-agent-calendar --stdout         書かずに、標準出力へ出す(確認用)
   tmux-agent-calendar --agenda [--color always|never] [--width N] [--height N]   今日と明日の日表示(縦の時間軸に予定を置く。空いている所が空き)
+  （幅があれば、今日の予定の右に「作業」の列を出す: 今日 Claude Code / Codex で動いたセッションの活動の時間帯を、予定と同じ時間軸に並べる。
+    取得は tmux-agent-daily --timeline）
   tmux-agent-calendar --agenda --list ...   同じ画面を、埋まり具合の横棒と予定の一覧にしたもの
   tmux-agent-calendar --check          icalBuddy と、カレンダーの許可の確認(カレンダーの数を出す)
 
@@ -25,15 +27,19 @@ icalBuddy が無い Mac では、何もしないで終わる（sidebar はカー
   AGENT_CALENDAR_EXCLUDE      除くカレンダー名(カンマ区切り。icalBuddy の -ec)
   AGENT_CALENDAR_INCLUDE      対象にするカレンダー名(カンマ区切り。icalBuddy の -ic。既定は全部)
   AGENT_CALENDAR_NOW          「いま」(YYYY-MM-DD HH:MM。--agenda の表示確認用)
+  AGENT_CALENDAR_TIMELINE_CMD  「作業」の列の取得コマンド(既定は同じ場所の tmux-agent-daily。--timeline --since <epoch> を付けて呼ぶ。空白区切り)
   AGENT_CALENDAR_DAY_FROM / _DAY_TO   勤務時間(時。既定 10 と 19。空き時間はこの中だけで数える。予定がはみ出せば表示だけ広がる)
 """
 import os
+import json
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import time
 import unicodedata
+from pathlib import Path
 
 ICALBUDDY = os.environ.get("AGENT_CALENDAR_ICALBUDDY", "icalBuddy")
 CACHE = os.environ.get("AGENT_CALENDAR_CACHE", "/tmp/tmux-agent-sidebar-calendar.txt")
@@ -51,6 +57,7 @@ ALLDAY_LINE = re.compile(r"^(\d{4})-(\d\d)-(\d\d)(?: - (\d{4})-(\d\d)-(\d\d))?(?
 URL = re.compile(r"https?://[^\s<>\")\]」』]+")
 MEETING_HOSTS = ("zoom.us", "zoom.com", "meet.google.com", "teams.microsoft.com", "teams.live.com", "webex.com", "whereby.com")
 PROP_SEP = " ¦ "
+TIMELINE_CMD = os.environ.get("AGENT_CALENDAR_TIMELINE_CMD", "")
 
 ESC = "\033"
 DIM = f"{ESC}[38;5;245m"
@@ -411,8 +418,8 @@ def layout(events, day, start_min, step, n):
 def block(ev, k, w, now, color, last):
     """予定のブロックの 1 行(幅 w)。k = 予定の何行目か(0 行目がタイトル、1 行目が時間)。last = 最後の行(黒い下線で、続く予定との境目を示す)。"""
     kind = "past" if ev["end"] <= now else ("now" if ev["start"] <= now else "next")
-    bg, fg, edge = BLOCK_STYLE[kind]
-    text = ev["title"] if k == 0 else (f"{hhmm(ev['start'])}-{hhmm(ev['end'])}" if k == 1 else "")
+    bg, fg, edge = ev.get("style") or BLOCK_STYLE[kind]  # 作業の列は、種別ごとの色(style)を持つ
+    text = ev["title"] if k == 0 else (ev.get("sub") or f"{hhmm(ev['start'])}-{hhmm(ev['end'])}" if k == 1 else "")
     body = " " + clip(text, w - 3) if text and w >= 4 else ""
     body += " " * max(w - 1 - width_of(body), 0)
     if not color:
@@ -482,6 +489,54 @@ def allday_rows(titles, cw, color):
     return rows
 
 
+# ---- 「作業」の列: 今日 Claude Code / Codex で動いたセッションを、予定と同じ時間軸に置く ----
+WORK_LABEL = "作業"
+WORK_MIN_WIDTH, WORK_MAX_WIDTH = 28, 60
+# 作業のブロックの色(背景, 文字, 左端の縁)。予定の橙・黄・灰とは違う色相にする
+WORK_STYLE = {"Claude": (23, 255, 79), "Codex": (54, 255, 141)}
+
+
+def work_events(day_start):
+    """今日の作業の時間帯(tmux-agent-daily --timeline)を、予定と同じ形(start / end / title)にする。取得できなければ None。"""
+    cmd = shlex.split(TIMELINE_CMD) if TIMELINE_CMD else [str(Path(__file__).resolve().parent / "tmux-agent-daily")]
+    try:
+        out = subprocess.run(cmd + ["--timeline", "--since", str(day_start)], capture_output=True, text=True, timeout=TIMEOUT_SEC)
+        data = json.loads(out.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if out.returncode != 0 or not isinstance(data, list):
+        return None
+    events = []
+    for d in data:
+        try:
+            start, end = int(d["start"]), int(d["end"])
+            events.append({"start": start, "end": end, "title": str(d["title"]), "agent": str(d["agent"]), "repo": str(d["repo"]),
+                           "style": WORK_STYLE.get(d["agent"], WORK_STYLE["Claude"]),
+                           "sub": f"{d['repo']} {hhmm(start)}" + (f"-{hhmm(end)}" if end > start else "")})
+        except (KeyError, TypeError, ValueError):
+            continue
+    return events
+
+
+def work_head(work, day, cw, paint, color):
+    """「作業」の見出し(日付・稼働の合計・色の凡例)と、リポジトリごとの時間の 1 行。どちらも幅 cw。"""
+    spans = busy_spans(work, day)
+    date = f"  {time.strftime('%m/%d', time.localtime(at(day, 0)))}"
+    total = f"   稼働 {duration(sum(b - a for a, b in spans))}" if spans else "   まだありません"
+    legend = "  " + " ".join(f"{ESC}[38;5;{WORK_STYLE[a][2]}m■{RESET}{DIM}{a}{RESET}" if color else f"■{a}" for a in WORK_STYLE)
+    plain = WORK_LABEL + date + total + "  " + " ".join(f"■{a}" for a in WORK_STYLE)
+    head = paint(ORANGE, WORK_LABEL) + paint(DIM, date) + paint(GREEN, total) + legend
+    if width_of(plain) > cw:  # 狭いときは凡例を省く
+        head, plain = paint(ORANGE, WORK_LABEL) + paint(DIM, date) + paint(GREEN, total), WORK_LABEL + date + total
+    head += " " * max(cw - width_of(plain), 0)
+    per_repo = {}
+    for e in work:
+        per_repo.setdefault(e["repo"], []).append(e)
+    totals = sorted(((sum(b - a for a, b in busy_spans(es, day)), r) for r, es in per_repo.items()), reverse=True)
+    text = clip("  ".join(f"{r} {duration(t)}" for t, r in totals if t > 0), cw)
+    return head, paint(DIM, text) + " " * (cw - width_of(text))
+
+
 def agenda_grid(events, now, width, height, color):
     """今日(幅が 80 以上なら、明日も右に並べる)の日表示。上 2 行は日付と空き時間、残りが縦の時間軸。"""
     def paint(code, text):
@@ -490,7 +545,9 @@ def agenda_grid(events, now, width, height, color):
     allday = [e for e in events if e.get("allday")]
     events = [e for e in events if not e.get("allday")]
     today, tomorrow = day_of(now), day_of(now + 86400)
-    lo, hi = day_range(events, (today, tomorrow))
+    # 幅があれば、今日の予定と明日の間に「作業」の列を入れる(今日の作業だけ。取得できなければ入れない)
+    work = work_events(at(today, 0)) if width >= GUTTER + 2 * 30 + WORK_MIN_WIDTH + 4 else None
+    lo, hi = day_range(events + (work or []), (today, tomorrow))
     two = width >= 2 * GUTTER + 2 * 30 + 2
     shown_days = [today, tomorrow] if two else [today if now < at(today, hi) else tomorrow]
     n_allday = min(max((len(allday_titles(allday, d)) for d in shown_days), default=0), ALLDAY_ROWS)
@@ -502,12 +559,17 @@ def agenda_grid(events, now, width, height, color):
         n = avail
         first = min(max(lo // 60, time.localtime(now).tm_hour - 1), hi // 60 - n)
         start_min = max(first, lo // 60) * 60
-    if two:
+    wcw = 0
+    if two and work is not None:
+        avail = width - GUTTER - 4
+        wcw = min(max(avail // 3, WORK_MIN_WIDTH), WORK_MAX_WIDTH)
+        days, cw = [(today, "予定"), (tomorrow, "明日")], (avail - wcw) // 2
+    elif two:
         days, cw = [(today, "予定"), (tomorrow, "明日")], (width - GUTTER - 2) // 2
     else:
         # 1 列のときは、今日の時間帯が終わっていれば明日を出す
         days, cw = [(today, "予定") if now < at(today, hi) else (tomorrow, "明日")], width - GUTTER
-    heads, frees, cols, alls = [], [], [], []
+    heads, frees, cols, alls, widths = [], [], [], [], []
     for day, label in days:
         spans = busy_spans(events, day)
         date = f"  {time.strftime('%m/%d', time.localtime(at(day, 0)))}"
@@ -521,13 +583,21 @@ def agenda_grid(events, now, width, height, color):
         heads[-1] += " " * (cw - width_of(plain))
         cols.append(day_column(events, day, start_min, step, n, now, cw, paint, color))
         alls.append(allday_rows(allday_titles(allday, day), cw, color))
+        widths.append(cw)
+    if wcw:
+        head, free = work_head(work, today, wcw, paint, color)
+        heads.insert(1, head)
+        frees.insert(1, free)
+        cols.insert(1, day_column(work, today, start_min, step, n, now, wcw, paint, color))
+        alls.insert(1, [])
+        widths.insert(1, wcw)
     gap = "  "
     pad = " " * GUTTER
     lines = [pad + gap.join(heads), pad + gap.join(frees)]
     # 終日の予定は、Google カレンダーのように時間軸の上に置く(行の左に「終日」)
     for i in range(n_allday):
         label = paint(DIM, "終日") + "  " if i == 0 else pad
-        lines.append(label + gap.join(a[i] if i < len(a) else " " * cw for a in alls))
+        lines.append(label + gap.join(a[i] if i < len(a) else " " * w for a, w in zip(alls, widths)))
     now_row = (now - at(today, start_min)) // (step * 60)
     for i in range(n):
         lines.append(gutter(start_min, step, i, now_row if today == day_of(now) else -1, now, paint) + gap.join(c[i] for c in cols))
