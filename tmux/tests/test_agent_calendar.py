@@ -195,6 +195,7 @@ class CalendarTest(unittest.TestCase):
         screen = self.work_grid([("Claude", "dotfiles", "sidebar の改善", "10:00", "10:40"), ("Codex", "mimi", "調査", "11:00", "11:20")])
         self.assertIn("作業", screen)
         self.assertIn("稼働 1h", screen)  # 40 分 + 20 分
+        self.assertNotIn("実 ", screen)  # 重ならなければ、実時間は添えない
         self.assertIn("dotfiles 40m", screen)
         self.assertIn("mimi 20m", screen)
         self.assertIn("■Claude", screen)
@@ -207,6 +208,12 @@ class CalendarTest(unittest.TestCase):
         args = self.read(self.timeline_args).split()
         self.assertEqual(args[0], "--timeline")
         self.assertEqual(int(args[2]), stamp(0, "00:00")[1])
+
+    def test_作業の列_並列の作業は_重なりを引かずに足し_実時間と並列度を添える(self):
+        # 10:00-11:00(60 分)と 10:30-11:30(60 分): 合計 2h、実時間は 10:00-11:30 の 1h30m、並列度 ×1.3
+        screen = self.work_grid([("Claude", "a", "ひとつめ", "10:00", "11:00"), ("Codex", "a", "ふたつめ", "10:30", "11:30")])
+        self.assertIn("稼働 2h (実 1h30m ×1.3)", screen)
+        self.assertIn("a 2h", screen)  # リポジトリごとの時間も、重なりを引かない
 
     def test_作業の列_作業が無ければ_まだありません(self):
         self.assertIn("まだありません", self.work_grid([]))

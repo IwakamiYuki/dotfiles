@@ -518,11 +518,22 @@ def work_events(day_start):
     return events
 
 
+def work_seconds(events, day):
+    """day のぶんの、各セッションの時間の合計(重なりは引かない)。"""
+    lo, hi = at(day, 0), at(day, 24 * 60)
+    return sum(max(min(e["end"], hi) - max(e["start"], lo), 0) for e in events)
+
+
 def work_head(work, day, cw, paint, color):
     """「作業」の見出し(日付・稼働の合計・色の凡例)と、リポジトリごとの時間の 1 行。どちらも幅 cw。"""
-    spans = busy_spans(work, day)
     date = f"  {time.strftime('%m/%d', time.localtime(at(day, 0)))}"
-    total = f"   稼働 {duration(sum(b - a for a, b in spans))}" if spans else "   まだありません"
+    # 稼働 = 各セッションの時間の合計(並列で動いたぶんも、そのまま足す)。実時間 = 重なりを 1 つにまとめた長さ。並列度 = 合計 ÷ 実時間
+    total_sec, real_sec = work_seconds(work, day), sum(b - a for a, b in busy_spans(work, day))
+    total = "   まだありません"
+    if total_sec > 0:
+        total = f"   稼働 {duration(total_sec)}"
+        if total_sec > real_sec:
+            total += f" (実 {duration(real_sec)} ×{total_sec / real_sec:.1f})"
     legend = "  " + " ".join(f"{ESC}[38;5;{WORK_STYLE[a][2]}m■{RESET}{DIM}{a}{RESET}" if color else f"■{a}" for a in WORK_STYLE)
     plain = WORK_LABEL + date + total + "  " + " ".join(f"■{a}" for a in WORK_STYLE)
     head = paint(ORANGE, WORK_LABEL) + paint(DIM, date) + paint(GREEN, total) + legend
@@ -532,7 +543,7 @@ def work_head(work, day, cw, paint, color):
     per_repo = {}
     for e in work:
         per_repo.setdefault(e["repo"], []).append(e)
-    totals = sorted(((sum(b - a for a, b in busy_spans(es, day)), r) for r, es in per_repo.items()), reverse=True)
+    totals = sorted(((work_seconds(es, day), r) for r, es in per_repo.items()), reverse=True)
     text = clip("  ".join(f"{r} {duration(t)}" for t, r in totals if t > 0), cw)
     return head, paint(DIM, text) + " " * (cw - width_of(text))
 
