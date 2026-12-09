@@ -238,6 +238,69 @@ class CalendarTest(unittest.TestCase):
         row = self.row(screen, "ひとつめ")
         self.assertIn("ふたつめ", row)  # 同じ行に、2 つ並ぶ
 
+    # ---- 作業のブロックのクリック(--hit): そのセッションを動かしている pane を探す ----
+
+    def fake_agents(self, agents):
+        path = os.path.join(self.dir, "fake-agents")
+        with open(path, "w") as f:
+            f.write(f"#!/bin/sh\ncat <<'EOF'\n{json.dumps(agents)}\nEOF\n")
+        os.chmod(path, 0o755)
+        return path
+
+    def hit(self, line, x, spans, agents, width=140):
+        today = stamp(0, "00:00")[0]
+        data = [{"agent": a, "repo": r, "title": t, "session": sid, "start": stamp(0, s)[1], "end": stamp(0, e)[1]} for a, r, t, sid, s, e in spans]
+        timeline = os.path.join(self.dir, "fake-timeline")
+        with open(timeline, "w") as f:
+            f.write(f"#!/bin/sh\ncat <<'EOF'\n{json.dumps(data)}\nEOF\n")
+        os.chmod(timeline, 0o755)
+        return self.run_script(self.fake_icalbuddy(""), "--agenda", "--hit", f"{line},{x}", "--width", str(width), "--height", "44",
+                               env={"AGENT_CALENDAR_NOW": f"{today} 12:00", "AGENT_CALENDAR_TIMELINE_CMD": timeline,
+                                    "AGENT_CALENDAR_AGENTS_CMD": self.fake_agents(agents)}).stdout
+
+    def block_cell(self, spans, title, width=140):
+        """作業のブロックのタイトルの位置(出力の行・桁。0 始まり)。"""
+        today = stamp(0, "00:00")[0]
+        data = [{"agent": a, "repo": r, "title": t, "session": sid, "start": stamp(0, s)[1], "end": stamp(0, e)[1]} for a, r, t, sid, s, e in spans]
+        timeline = os.path.join(self.dir, "fake-timeline")
+        with open(timeline, "w") as f:
+            f.write(f"#!/bin/sh\ncat <<'EOF'\n{json.dumps(data)}\nEOF\n")
+        os.chmod(timeline, 0o755)
+        screen = self.run_script(self.fake_icalbuddy(""), "--agenda", "--color", "never", "--width", str(width), "--height", "44",
+                                 env={"AGENT_CALENDAR_NOW": f"{today} 12:00", "AGENT_CALENDAR_TIMELINE_CMD": timeline}).stdout
+        for i, line in enumerate(screen.splitlines()):
+            if title in line and line.startswith(("1", "0")):
+                head = line[:line.index(title)]
+                import unicodedata
+                return i, sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in head)
+        self.fail(screen)
+
+    def test_hit_ブロックの上なら_動いているセッションの_pane_を返す(self):
+        spans = [("Claude", "dotfiles", "クリック先", "sess-1", "10:00", "10:40"), ("Codex", "mimi", "別の作業", "sess-2", "11:00", "11:30")]
+        line, x = self.block_cell(spans, "クリック先")
+        agents = [{"pane": "%7", "sessionId": "sess-1"}, {"pane": "%8", "sessionId": "sess-2"}]
+        self.assertEqual(self.hit(line, x, spans, agents), "pane\t%7\n")
+        line, x = self.block_cell(spans, "別の作業")
+        self.assertEqual(self.hit(line, x + 2, spans, agents), "pane\t%8\n")
+
+    def test_hit_セッションがもう動いていなければ_gone_とタイトル(self):
+        spans = [("Claude", "dotfiles", "終わった作業", "sess-1", "10:00", "10:40")]
+        line, x = self.block_cell(spans, "終わった作業")
+        self.assertEqual(self.hit(line, x, spans, [{"pane": "%7", "sessionId": "other"}]), "gone\t終わった作業\n")
+
+    def test_hit_ブロックの外では_何も出さない(self):
+        spans = [("Claude", "dotfiles", "クリック先", "sess-1", "10:00", "10:40")]
+        line, x = self.block_cell(spans, "クリック先")
+        agents = [{"pane": "%7", "sessionId": "sess-1"}]
+        self.assertEqual(self.hit(line, 0, spans, agents), "")  # 時刻の欄
+        self.assertEqual(self.hit(line + 30, x, spans, agents), "")  # 下の空白
+        self.assertEqual(self.hit(0, x, spans, agents), "")  # 見出し
+
+    def test_hit_セッション_ID_の無い作業は_動いている_Agent_と結びつけない(self):
+        spans = [("Claude", "dotfiles", "ID なし", "", "10:00", "10:40")]
+        line, x = self.block_cell(spans, "ID なし")
+        self.assertEqual(self.hit(line, x, spans, [{"pane": "%7", "sessionId": ""}]), "gone\tID なし\n")
+
     # ---- 今日の予定の画面(--agenda): cockpit の右の枠 ----
 
     def agenda(self, out, now, width=50, height=24, color="never"):

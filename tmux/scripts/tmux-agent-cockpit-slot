@@ -8,7 +8,9 @@
 #   cockpit 内   : 「Agent を選ぶと、ここに表示される」
 #   cockpit 内で window option @agent_cockpit_view=daily のとき: Daily ダッシュボード（tmux-agent-daily の画面）。
 #                  Agent の pane の代わりに、同じ右の枠へ出す。数秒ごとに描き直す（ノートや作業が変わるため）
-#   cockpit 内で @agent_cockpit_view=calendar のとき: 今日と明日の予定（tmux-agent-calendar --agenda の画面）。同じく数秒ごとに描き直す（時間で変わるため）
+#   cockpit 内で @agent_cockpit_view=calendar のとき: 今日と明日の予定（tmux-agent-calendar --agenda の画面）。同じく数秒ごとに描き直す（時間で変わるため）。
+#                  「作業」の列のブロックを **クリック** すると、そのセッションがまだ動いていれば、その Agent を右の枠へ出してフォーカスする
+#                  （tmux-agent-calendar --agenda --hit で、クリックの位置から pane を割り出す。動いていなければ display-message で知らせる）
 #   それ以外の window: 「ここにいた Agent は cockpit に表示中」
 
 set -u
@@ -24,8 +26,12 @@ DIM="${ESC}[38;5;245m"
 ORANGE="${ESC}[38;5;208m"
 RESET="${ESC}[0m"
 
+MOUSE_ON="${ESC}[?1000h${ESC}[?1006h"
+MOUSE_OFF="${ESC}[?1000l${ESC}[?1006l"
+TAB=$'\t'
+
 cleanup() {
-  printf '%s' "${ESC}[?25h${RESET}"
+  printf '%s' "${MOUSE_OFF}${ESC}[?25h${RESET}"
   stty echo 2>/dev/null
 }
 trap cleanup EXIT
@@ -40,7 +46,7 @@ draw() {
   h=${h:-24}
   row=$((h / 2))
   ((row < 1)) && row=1
-  printf '%s' "${ESC}[2J"
+  printf '%s' "${MOUSE_OFF}${ESC}[2J"
   if [ "$in_cockpit" = 1 ]; then
     printf '%s' "${ESC}[${row};3H${ORANGE}Agent cockpit${RESET}"
     printf '%s' "${ESC}[$((row + 1));3H${DIM}左の一覧で j / k を押すと、Agent の pane がここに表示されます${RESET}"
@@ -57,7 +63,7 @@ draw_daily() {
   h=${h:-24}
   w=${w:-80}
   out=$("$BIN_DIR/tmux-agent-daily" --color always --width $((w - 2)) --height $((h - 2)) 2>&1)
-  printf '%s' "${ESC}[2J"
+  printf '%s' "${MOUSE_OFF}${ESC}[2J"
   while IFS= read -r line; do
     ((row > h - 2)) && break
     printf '%s' "${ESC}[${row};2H${line}${RESET}"
@@ -73,13 +79,63 @@ draw_calendar() {
   h=${h:-24}
   w=${w:-80}
   out=$("$BIN_DIR/tmux-agent-calendar" --agenda --color always --width $((w - 2)) --height $((h - 2)) 2>&1)
-  printf '%s' "${ESC}[2J"
+  printf '%s' "${MOUSE_ON}${ESC}[2J"
   while IFS= read -r line; do
     ((row > h - 2)) && break
     printf '%s' "${ESC}[${row};2H${line}${RESET}"
     row=$((row + 1))
   done <<< "$out"
   printf '%s' "${ESC}[${h};2H${DIM}⏎ 会議を開く(無ければカレンダー)${RESET}"
+}
+
+# 作業の列のブロックをクリックしたとき: そのセッションを動かしている Agent を、右の枠へ出してフォーカスする。
+# 行・桁は 1 始まりの画面の座標。draw_calendar は 1 行目・2 桁目から描くので、--hit には 0 始まりの出力の座標へ直して渡す
+on_click() {
+  local row=$1 col=$2 h w res pane cock sb
+  read -r h w < <(stty size 2>/dev/null)
+  h=${h:-24}
+  w=${w:-80}
+  ((col < 2)) && return
+  res=$("$BIN_DIR/tmux-agent-calendar" --agenda --hit "$((row - 1)),$((col - 2))" --width $((w - 2)) --height $((h - 2)) 2>/dev/null)
+  case "$res" in
+    "pane${TAB}"%*)
+      pane=${res#pane${TAB}}
+      cock=$(tmux display-message -p -t "${TMUX_PANE:-}" '#{window_id}' 2>/dev/null)
+      "$BIN_DIR/tmux-agent-cockpit" show "$pane" >/dev/null 2>&1
+      # 枠に入ったことを確かめてから、sidebar の選択を追従させ(@agent_new_pane。通知のクリックと同じ経路)、フォーカスを移す
+      [ -n "$cock" ] && [ "$(tmux display-message -p -t "$pane" '#{window_id}' 2>/dev/null)" = "$cock" ] || { tmux display-message "cockpit に出せませんでした" 2>/dev/null; return; }
+      sb=$(tmux list-panes -t "$cock" -F '#{pane_id} #{@agent_sidebar}' 2>/dev/null | awk '$2 == 1 { print $1; exit }')
+      [ -n "$sb" ] && tmux set-option -p -t "$sb" @agent_new_pane "$pane" 2>/dev/null
+      tmux select-pane -t "$pane" 2>/dev/null
+      ;;
+    "gone${TAB}"*)
+      tmux display-message "そのセッションは、もう動いていません(または特定できません): ${res#gone${TAB}}" 2>/dev/null
+      ;;
+  esac
+}
+
+# 1 文字読む。ESC で始まるマウス(SGR: ESC [ < ボタン ; 桁 ; 行 M/m)なら、左ボタンの押下のときだけ on_click を呼ぶ。
+# bash 3.2 は小数の read -t が使えないので、続きの文字も整数秒で待つ(マウスの列は一度に届くので、すぐ読める)
+read_input() {
+  local c seq="" n=0
+  IFS= read -rsn1 -t 1 c || return 0
+  [ "$c" = "$ESC" ] || return 0
+  IFS= read -rsn1 -t 1 c || return 0
+  [ "$c" = "[" ] || return 0
+  IFS= read -rsn1 -t 1 c || return 0
+  [ "$c" = "<" ] || return 0
+  while ((n < 24)); do
+    IFS= read -rsn1 -t 1 c || return 0
+    case "$c" in
+      M | m) break ;;
+      *) seq+=$c ;;
+    esac
+    n=$((n + 1))
+  done
+  [ "$c" = M ] || return 0  # 離したとき(m)は何もしない
+  local btn=${seq%%;*} rest=${seq#*;}
+  [ "$btn" = 0 ] || return 0
+  on_click "${rest#*;}" "${rest%%;*}"
 }
 
 last=""
@@ -101,6 +157,6 @@ while :; do
     draw "$here"
     last=$state
   fi
-  # 待ちながら入力を捨てる（read の待ち時間を sleep の代わりにする）
-  IFS= read -rsn1 -t 1 _ || true
+  # 待ちながら入力を読む（read の待ち時間を sleep の代わりにする。キーは捨てる。カレンダーの画面のクリックだけ処理する）
+  read_input
 done

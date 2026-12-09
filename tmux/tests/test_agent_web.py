@@ -112,6 +112,7 @@ class DetectTest(unittest.TestCase):
         by_type = {a["type"]: a for a in out}
         self.assertEqual(by_type["Claude"]["pane"], "%1")
         self.assertEqual(by_type["Claude"]["status"], "working")
+        self.assertEqual(by_type["Claude"]["sessionId"], "s")  # 予定表の作業のクリックが、動いているセッションを探すのに使う
         self.assertEqual(by_type["Codex"]["pane"], "%2")
         self.assertEqual(by_type["Codex"]["status"], "unknown")
 
@@ -143,6 +144,12 @@ class DetectTest(unittest.TestCase):
         self.assertEqual((a["pid"], a["threadId"]), (210, "t"))  # スレッドが決まらなければ空
         (a,) = self.codex_agent([self.thread(cwd="/elsewhere")])
         self.assertEqual(a["threadId"], "")
+
+    def test_codex_のセッション_ID_は_スレッド_ID(self):
+        (a,) = self.codex_agent([self.thread()])
+        self.assertEqual(a["sessionId"], "t")
+        (a,) = self.codex_agent([self.thread(cwd="/elsewhere")])
+        self.assertEqual(a["sessionId"], "")
 
     def test_codex_作業中と待ちの状態(self):
         (a,) = self.codex_agent([self.thread(status="active")])
@@ -554,6 +561,7 @@ class ServerIntegrationTest(unittest.TestCase):
         # pid・スレッド ID は tmux-agent-restart 用で、スマホへは渡さない
         self.assertNotIn("pid", agent)
         self.assertNotIn("threadId", agent)
+        self.assertNotIn("sessionId", agent)
 
     def test_send_text_and_keys_reach_the_pane_and_capture_shows_them(self):
         cookie = self.login()

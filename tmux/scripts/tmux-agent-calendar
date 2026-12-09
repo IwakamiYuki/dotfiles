@@ -18,6 +18,8 @@ icalBuddy が無い Mac では、何もしないで終わる（sidebar はカー
   tmux-agent-calendar --agenda [--color always|never] [--width N] [--height N]   今日と明日の日表示(縦の時間軸に予定を置く。空いている所が空き)
   （幅があれば、今日の予定の右に「作業」の列を出す: 今日 Claude Code / Codex で動いたセッションの活動の時間帯を、予定と同じ時間軸に並べる。
     取得は tmux-agent-daily --timeline）
+  tmux-agent-calendar --agenda --hit 行,桁 --width N --height N   「作業」の列のブロックをクリックしたときの判定(行・桁は --agenda の出力の 0 始まり)。
+    動いているセッションなら「pane<TAB>pane_id」、もう動いていなければ「gone<TAB>タイトル」、ブロックの上でなければ何も出さない
   tmux-agent-calendar --agenda --list ...   同じ画面を、埋まり具合の横棒と予定の一覧にしたもの
   tmux-agent-calendar --check          icalBuddy と、カレンダーの許可の確認(カレンダーの数を出す)
 
@@ -28,6 +30,7 @@ icalBuddy が無い Mac では、何もしないで終わる（sidebar はカー
   AGENT_CALENDAR_INCLUDE      対象にするカレンダー名(カンマ区切り。icalBuddy の -ic。既定は全部)
   AGENT_CALENDAR_NOW          「いま」(YYYY-MM-DD HH:MM。--agenda の表示確認用)
   AGENT_CALENDAR_TIMELINE_CMD  「作業」の列の取得コマンド(既定は同じ場所の tmux-agent-daily。--timeline --since <epoch> を付けて呼ぶ。空白区切り)
+  AGENT_CALENDAR_AGENTS_CMD    --hit が「動いているセッション」を探すコマンド(既定は同じ場所の tmux-agent-web --list-agents。空白区切り)
   AGENT_CALENDAR_DAY_FROM / _DAY_TO   勤務時間(時。既定 10 と 19。空き時間はこの中だけで数える。予定がはみ出せば表示だけ広がる)
 """
 import os
@@ -429,8 +432,9 @@ def block(ev, k, w, now, color, last):
     return f"{ESC}[48;5;{bg};38;5;{edge}m{underline}▌{ESC}[38;5;{fg}m{body[:max(w - 1, 0)]}{RESET}"
 
 
-def day_column(events, day, start_min, step, n, now, cw, paint, color):
-    """1 日ぶんの列(n 行、各行は表示幅 cw)。予定の無い所は空白(1 時間ごとに薄い線。いまの行は黄色の線)。"""
+def day_column(events, day, start_min, step, n, now, cw, paint, color, hits=None):
+    """1 日ぶんの列(n 行、各行は表示幅 cw)。予定の無い所は空白(1 時間ごとに薄い線。いまの行は黄色の線)。
+    hits(リスト)を渡すと、描いたブロックの位置を (行, 左の桁, 右の桁, 予定) で足す(クリックの判定用)。"""
     items = layout(events, day, start_min, step, n)
     by_row = [[] for _ in range(n)]
     for it in items:
@@ -454,6 +458,8 @@ def day_column(events, day, start_min, step, n, now, cw, paint, color):
             if x0 > x:
                 pieces.append(fill(x0 - x))
             pieces.append(block(it["ev"], k, w, now, color, i == it["r1"] - 1))
+            if hits is not None:
+                hits.append((i, x0, x0 + w, it["ev"]))
             x = x0 + w
         if x < cw:
             pieces.append(fill(cw - x))
@@ -510,7 +516,7 @@ def work_events(day_start):
     for d in data:
         try:
             start, end = int(d["start"]), int(d["end"])
-            events.append({"start": start, "end": end, "title": str(d["title"]), "agent": str(d["agent"]), "repo": str(d["repo"]),
+            events.append({"start": start, "end": end, "title": str(d["title"]), "agent": str(d["agent"]), "repo": str(d["repo"]), "session": str(d.get("session") or ""),
                            "style": WORK_STYLE.get(d["agent"], WORK_STYLE["Claude"]),
                            "sub": f"{d['repo']} {hhmm(start)}" + (f"-{hhmm(end)}" if end > start else "")})
         except (KeyError, TypeError, ValueError):
@@ -548,8 +554,9 @@ def work_head(work, day, cw, paint, color):
     return head, paint(DIM, text) + " " * (cw - width_of(text))
 
 
-def agenda_grid(events, now, width, height, color):
-    """今日(幅が 80 以上なら、明日も右に並べる)の日表示。上 2 行は日付と空き時間、残りが縦の時間軸。"""
+def agenda_grid(events, now, width, height, color, hits=None):
+    """今日(幅が 80 以上なら、明日も右に並べる)の日表示。上 2 行は日付と空き時間、残りが縦の時間軸。
+    hits(リスト)を渡すと、「作業」の列のブロックの位置を (行, 左の桁, 右の桁, 予定) で足す(出力の行・桁。0 始まり)。"""
     def paint(code, text):
         return f"{code}{text}{RESET}" if color else text
 
@@ -599,7 +606,10 @@ def agenda_grid(events, now, width, height, color):
         head, free = work_head(work, today, wcw, paint, color)
         heads.insert(1, head)
         frees.insert(1, free)
-        cols.insert(1, day_column(work, today, start_min, step, n, now, wcw, paint, color))
+        work_hits = [] if hits is not None else None
+        cols.insert(1, day_column(work, today, start_min, step, n, now, wcw, paint, color, work_hits))
+        for i, x0, x1, ev in work_hits or []:
+            hits.append((2 + n_allday + i, GUTTER + widths[0] + 2 + x0, GUTTER + widths[0] + 2 + x1, ev))
         alls.insert(1, [])
         widths.insert(1, wcw)
     gap = "  "
@@ -613,6 +623,25 @@ def agenda_grid(events, now, width, height, color):
     for i in range(n):
         lines.append(gutter(start_min, step, i, now_row if today == day_of(now) else -1, now, paint) + gap.join(c[i] for c in cols))
     return lines[:height]
+
+
+AGENTS_CMD = os.environ.get("AGENT_CALENDAR_AGENTS_CMD", "")
+
+
+def running_pane(session):
+    """そのセッションを動かしている Agent の pane_id(tmux-agent-web --list-agents)。動いていなければ空。"""
+    if not session:
+        return ""
+    cmd = shlex.split(AGENTS_CMD) if AGENTS_CMD else [str(Path(__file__).resolve().parent / "tmux-agent-web"), "--list-agents"]
+    try:
+        agents = json.loads(subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT_SEC).stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return ""
+    return next((str(a.get("pane") or "") for a in agents if isinstance(a, dict) and a.get("sessionId") == session), "")
+
+
+def hit_at(hits, line, x):
+    return next((ev for l, x0, x1, ev in hits if l == line and x0 <= x < x1), None)
 
 
 def option(args, name, default):
@@ -634,6 +663,17 @@ def main(args):
         width = int(option(args, "--width", "60"))
         height = int(option(args, "--height", "24"))
         color = option(args, "--color", "always") != "never"
+        if "--hit" in args:
+            # クリックの判定: 「作業」の列のブロックの上なら、そのセッションを動かしている pane を出す(「pane<TAB>%12」)。
+            # セッションがもう動いていなければ「gone<TAB>タイトル」、ブロックの上でなければ何も出さない
+            line, x = (int(v) for v in option(args, "--hit", "-1,-1").split(","))
+            hits = []
+            agenda_grid(events or [], now, width, height, False, hits)
+            ev = hit_at(hits, line, x)
+            if ev:
+                pane = running_pane(ev.get("session", ""))
+                print(f"pane\t{pane}" if pane else f"gone\t{ev['title']}")
+            return 0
         draw = agenda_list if "--list" in args else agenda_grid
         print("\n".join(draw(events or [], now, width, height, color)))
         return 0

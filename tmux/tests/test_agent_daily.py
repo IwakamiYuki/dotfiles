@@ -506,6 +506,7 @@ class TimelineTest(TmpCase):
         [span] = self.timeline()
         self.assertEqual((span["start"], span["end"]), (epoch(10, 0), epoch(10, 30)))
         self.assertEqual((span["agent"], span["title"]), ("Claude", "作業A"))
+        self.assertEqual(span["session"], "s1")  # Claude はトランスクリプトのファイル名 = セッション ID
 
     def test_間が15分を超えて空けば_別の時間帯になる(self):
         self.claude_log("s1", [(10, 0), (10, 10), (12, 0), (12, 5)])
@@ -538,11 +539,12 @@ class TimelineTest(TmpCase):
 
     def test_Codex_は全レコードの時刻を使い_非対話の実行は除く(self):
         for name, source in (("a", "cli"), ("b", "exec")):
-            meta = {"timestamp": iso(14, 0), "type": "session_meta", "payload": {"cwd": "/nonexistent/cx", "source": source, "originator": "codex_exec" if source == "exec" else "codex_cli"}}
+            meta = {"timestamp": iso(14, 0), "type": "session_meta", "payload": {"id": f"thread-{name}", "cwd": "/nonexistent/cx", "source": source, "originator": "codex_exec" if source == "exec" else "codex_cli"}}
             msg = {"timestamp": iso(14, 8), "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"質問{name}"}]}}
             write_jsonl(self.codex / "2026" / "10" / "15" / f"rollout-{name}.jsonl", [meta, msg], epoch(23, 0))
         [span] = self.timeline()
         self.assertEqual((span["agent"], span["title"], span["repo"]), ("Codex", "質問a", "cx"))
+        self.assertEqual(span["session"], "thread-a")  # Codex は session_meta の id(スレッド ID)
         self.assertEqual((span["start"], span["end"]), (epoch(14, 0), epoch(14, 8)))
 
     def test_伸びた分だけ読み足す_書きかけの行は次回に回す(self):

@@ -393,12 +393,13 @@ def timeline_entry(agent: str, path: Path, size: int, old: dict, title_dir: Path
     if agent == "Claude":
         title = claude_title(path.stem, read_tail_lines(path), title_dir)
         cwd = next((str(rec["cwd"]) for rec in read_head(path) if rec.get("cwd")), "")
-        skip = False
+        skip, session = False, path.stem
     else:
         meta = next((rec.get("payload") or {} for rec in read_head(path, 1)), {})
         skip = meta.get("source") == "exec" or meta.get("originator") == "codex_exec"  # 非対話の実行は作業ではない
         title, cwd = ("" if skip else codex_first_prompt(path)), str(meta.get("cwd") or "")
-    return {"size": size, "off": off, "spans": spans, "agent": agent, "title": title, "cwd": cwd,
+        session = str(meta.get("id") or path.stem[-36:])  # スレッド ID(rollout-<日時>-<ID>.jsonl の ID)
+    return {"size": size, "off": off, "spans": spans, "agent": agent, "title": title, "cwd": cwd, "session": session,
             "repo": repo_name(cwd, repos), "skip": skip}
 
 
@@ -410,13 +411,13 @@ def collect_timeline(claude_dir: Path, codex_dir: Path, since: float, now: dt.da
     out = []
     for agent, path, st in timeline_files(claude_dir, codex_dir, since, now):
         old = cache.get(str(path)) or {}
-        entry = old if old.get("size") == st.st_size and "spans" in old else timeline_entry(agent, path, st.st_size, old, title_dir, repos)
+        entry = old if old.get("size") == st.st_size and "session" in old else timeline_entry(agent, path, st.st_size, old, title_dir, repos)
         fresh[str(path)] = entry
         if entry["skip"] or not entry["title"]:
             continue
         for start, end in entry["spans"]:
             if end > since:
-                out.append({"agent": agent, "title": entry["title"], "repo": entry["repo"], "start": start, "end": end})
+                out.append({"agent": agent, "title": entry["title"], "repo": entry["repo"], "session": entry["session"], "start": start, "end": end})
     try:  # 読めなくなった（古くなった）ファイルのぶんは、ここで落ちる
         tmp = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

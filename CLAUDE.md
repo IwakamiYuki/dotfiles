@@ -19,7 +19,7 @@ macOS 開発環境用の dotfiles リポジトリ。vim、tmux、zsh、Claude Co
 - Lazygit: オレンジ系カラースキーム
 
 ### シンボリックリンク構造
-- すべての設定ファイルは `~/dotfiles/` から `~/` へリンク
+- 設定ファイルは `~/dotfiles/` から `~/` へリンク（**例外: `~/.zshrc` はリンクにせず、`~/dotfiles/.zshrc` を `source` する**。「Zsh (.zshrc)」の項を参照）
 - 変更は必ずリポジトリ内のファイルに対して実行
 - リンク切れに注意（特に Claude Code 関連）
 
@@ -31,7 +31,10 @@ macOS 開発環境用の dotfiles リポジトリ。vim、tmux、zsh、Claude Co
 ln -sf ~/dotfiles/.vimrc ~/.vimrc
 ln -sf ~/dotfiles/.tmux.conf ~/.tmux.conf
 ln -s ~/.vimrc ~/.ideavimrc
-ln -sf ~/dotfiles/.zshrc ~/.zshrc
+# ~/.zshrc はリンクにしない（実ファイルのまま）。共通設定は ~/dotfiles/.zshrc に置き、~/.zshrc から source する
+# この Mac 固有の設定（トークン・パス・gcloud / dotnetup などインストーラの追記）は ~/.zshrc 側に書く
+[ -L ~/.zshrc ] && rm ~/.zshrc  # 旧方式（リンク）だったときは、先に外す（中身は dotfiles 側にある）
+grep -qs 'dotfiles/.zshrc' ~/.zshrc || echo '[ -f ~/dotfiles/.zshrc ] && source ~/dotfiles/.zshrc' >> ~/.zshrc
 # tmux/scripts/ はディレクトリごとリンクする（.tmux.conf が ~/.tmux/scripts/ を参照。スクリプトが増えてもリンクの追加は不要）
 # 旧方式（ファイルごとのリンク）で ~/.tmux/scripts が実ディレクトリのときは、先に退避する: mv ~/.tmux/scripts ~/.tmux/scripts.bak
 mkdir -p ~/.tmux
@@ -199,6 +202,12 @@ daemon なし。各 sidebar が 2 秒ごとに tmux と ps を見て描画する
   - **状態は 3 つ**（`read_calendar`。AG_STATUS に `cal_*`）: `NEXT`（IDLE と同じ緑。12 時間先まで。`CALENDAR_HORIZON_SEC`）/ `SOON`（琥珀色。**開始の 3 分前から**。`CALENDAR_SOON_SEC`。tmux の option `@agent_sidebar_calendar_soon` に分で書けば替わる。環境変数 `AGENT_SIDEBAR_CALENDAR_SOON_MIN` が先）/ `NOW`（**WORKING と同じ黄色 + スピナー**。進行中）。開始前の予定が SOON の範囲に入ったら、進行中の予定よりそちらを優先する（次の予定に気づくため）。終わった予定は出さない
   - 選べるカードで、`j` / `k` の流れの中にある。cockpit は、選ぶと右の枠に **今日と明日の予定**（`tmux-agent-calendar --agenda`。window option `@agent_cockpit_view=calendar`。slot が 10 秒ごとに描き直す）を出す。画面は **Google カレンダーの「日」表示**: 左に 1 時間ごとの時刻、右に縦の時間軸があり、予定は開始の時刻の行から時間の長さだけ縦に伸びる色つきのブロック（1 行目タイトル、2 行目 `10:30-11:00`。これから = 橙、進行中 = 黄、終わった = 灰）で、**予定の無い所が空き**。いまの行は黄色の線と現在時刻で示す。重なる予定は横に並べる。上 2 行は、日付 + **空きの合計**（今日は `空き 残り 6h / 全体 6h30m`、明日は `空き 9h`）と、**空き時間の一覧**（`空き 12:20-13:00 14:00-15:00`。30 分以上の隙間だけ。今日はいま以降）。連続する予定の境目が分かるよう、各ブロックの最後の行に **黒い下線**を引く（`ESC[4m` + 下線の色 `ESC[58;5;16m`。文字色のままだと白っぽくて目立ちすぎた。tmux 3.8 は `Setulc` で外側の端末へ通す）。幅が 80 以上なら今日と明日を左右に並べ、狭ければ今日だけ（今日の時間帯が終わっていれば明日）。1 行が表す時間は、行数に収まる最も細かい刻み（15 分 → 30 分 → 1 時間）にし、1 時間でも収まらなければ、いまの付近の時間帯だけを出す。**空きは勤務時間 10〜19 時の中だけで数える**（`AGENT_CALENDAR_DAY_FROM` / `_DAY_TO`）。表示する時間帯も基本は同じで、はみ出す予定があれば表示だけ広がる（広がった分は空きに数えない）。`tmux-agent-calendar --agenda --list` は、同じ内容を「埋まり具合の横棒（`█` と `░`）+ 予定の一覧（会議の URL つき）」にした別の画面（slot は使わない）。「リモートの場合はあけておく」のような自分用のブロックも予定として出る（除きたければ `AGENT_CALENDAR_EXCLUDE`）。`Enter` / クリックは **会議の URL を開く**（無ければ `open -a Calendar`）。`n` / `R` / `f` は「Agent ではありません」と断る。プレビューの対象外。選択の保存・復元は Daily カードと同じ（`@cal|Cal`）。表示の仕組み（右の枠の画面の名前）は `VIEW_NAME`（`daily` | `calendar`）
   - **作業の列**（予定表の `--agenda`）: 今日の予定と明日の間に **「作業」の列**を出し、今日 Claude Code / Codex で動いたセッションの **活動の時間帯**を、予定と同じ時間軸に色つきのブロックで並べる（Claude = 青緑 / Codex = 紫。見出しに凡例。1 行目 セッション名、2 行目 `リポジトリ 10:00-10:40`。同じ時間の作業は横に並ぶ）。「この会議の前後、何をしていたか」を振り返るための表示。見出しに **稼働の合計**、その下の行に **リポジトリごとの時間**（`mimi-server 33m  wow_client 4m`）。**稼働は、各セッションの時間を重なりを引かずに足した値**（並列で動かした効率を見せるため。2 並列で 8 時間なら 16 時間）。並列で重なったときだけ、実時間（重なりを 1 つにまとめた長さ）と並列度を添える（`稼働 2h (実 1h44m ×1.2)`）。リポジトリごとの時間も重なりを引かないので、合計が稼働と一致する。作業が無ければ「まだありません」。**今日だけ**（昨日以前は出さない）。**幅が 98 以上のときだけ**（予定 30 + 作業 28 + 明日 30 + 時刻の欄と隙間。狭いときは従来の表示）。取得できなかったとき（`tmux-agent-daily` が無い・失敗）は列ごと出さない。時間軸は、勤務時間（10〜19 時）の外の作業（深夜など）があれば、予定と同じ規則で表示だけ広がる（空きの計算には入れない）
+    - **ブロックをクリック**すると、そのセッションがまだ動いていれば、**その Agent を右の枠へ出して、フォーカスする**（通知のクリックと同じ流れ。sidebar の選択も `@agent_new_pane` で追従し、予定表の表示は解除される）。**もう動いていなければ**（終了した・Agent として特定できない）、何も開かず `display-message`（「そのセッションは、もう動いていません…」）で知らせる。ブロックの外・ボタンを離す操作・ホイールは何もしない
+      - 作業とセッションの対応は **セッション ID**: Claude は transcript のファイル名 = `claude agents --json` の `sessionId`、Codex は rollout の `session_meta` の id = 常駐デーモンのスレッド ID（どちらも実機で一致を確認）。`--timeline` の各要素が `session` を持ち、`tmux-agent-web --list-agents` の各 Agent が `sessionId` を持つ（`pid` / `threadId` と同じく内部用で、スマホ向けの `/api/agents` には出さない）。**Codex でスレッドが一意に決まらない Agent は `sessionId` が空**で、クリックしても「動いていない」扱いになる
+      - 実体は 2 段: slot（`tmux-agent-cockpit-slot`）が、予定表を出している間だけマウス報告（SGR）を有効にして、左ボタンの押下を読み、`tmux-agent-calendar --agenda --hit 行,桁 --width N --height N`（描いたときと同じ大きさ。ブロックの位置を `day_column` が `hits` に残す）で `pane<TAB>%12` / `gone<TAB>タイトル` / 空を得る。見つかれば `tmux-agent-cockpit show` → sidebar の選択を追従 → `select-pane`。bash 3.2 は小数の `read -t` が使えないので、マウスの続きの文字も整数秒で待つ（ふつうは一度に届くのですぐ読める）。予定表以外（Agent の表示・Daily）では、マウス報告を切る（クリックを tmux 本来の処理に戻すため）
+      - 描いてからクリックまでに時間帯の範囲が変わると（作業が増えて時間軸が広がるなど）、ブロックの位置がずれて別のブロック・空白に当たることがある（10 秒ごとに描き直すので、すぐ直る）
+      - 環境変数（テスト用）: `AGENT_CALENDAR_AGENTS_CMD`（`--list-agents` の代わり）
+      - テスト: `test_agent_cockpit_daily.py` の `CockpitWorkClickTest`（専用ソケットの tmux で、slot にマウスの列を送り、Agent が枠に出る・動いていなければ何もしない・外のクリック・マウス報告の入り切り）、`test_agent_calendar.py` の `test_hit_*`、`test_agent_web.py`（`sessionId`）、`test_agent_daily.py`（`session`）
     - 取得は `tmux-agent-daily --timeline --since <今日の 0 時の epoch>`（JSON）。トランスクリプトの user / assistant（Codex は全レコード）の時刻を、**間が 15 分以内のものでつないで 1 つの時間帯**にする（`WORK_GAP_SEC`。昼休みなどで空けば別の時間帯）。名前・リポジトリ・除外（名前の無いセッション・`codex exec`）の規則は Daily ダッシュボードと同じ
     - トランスクリプトは数 MB あるので、ファイルごとに「読み終えた位置・時間帯・名前」を `/tmp/tmux-agent-daily-timeline.json`（0600。`AGENT_DAILY_TIMELINE_CACHE`）へキャッシュし、**伸びた分だけ**読む（書きかけの最終行は次回に回す）。初回は全部読む（約 0.4 秒）が、2 回目以降は約 50ms（cockpit の slot が 10 秒ごとに描き直す）。大きさが変わらないファイルは読み直さず、書き直されたら（小さくなったら）読み直す
     - ⚠️ 時間帯は **トランスクリプトに記録された時刻**から求めるので、Agent が長い処理（15 分超）を 1 つの応答の中でしていると、その間が空いた扱いになり、時間帯が分かれる。ブロックの長さは「やり取りがあった時間」で、人が画面に向かっていた時間ではない
@@ -585,9 +594,17 @@ Enter まで一度に押すと、`/` やスキルの補完（Tab・↑↓で選�
 
 ### Zsh (.zshrc)
 - 100 万行の履歴管理
-- FZF 統合（`Ctrl-R` で履歴検索）
-- mise（バージョンマネージャー）、gcloud SDK
-- エイリアス: `l`, `ll`
+- FZF 統合（`Ctrl-R` で履歴検索）、zoxide（`cd` で `z` を試し、失敗したら組み込み `cd`）
+- Homebrew 版 git を優先する PATH（`/opt/homebrew/opt/git/bin` だけ。`brew shellenv` で `/opt/homebrew/bin` 全体を前に出すと `openssl` なども入れ替わり、`tmux-agent-web` の証明書生成に影響しうるため）
+- エイリアス: `l`, `ll`, `cfp`
+
+**`~/.zshrc` はリンクにしない（`~/dotfiles/.zshrc` を `source` する実ファイル）**:
+- 置き場所の分け方: **共通の設定は `~/dotfiles/.zshrc`**（git 管理）、**この Mac 固有のものは `~/.zshrc`**（git 管理外）
+- `~/.zshrc` 側に置くもの: 認証トークン（社内モデルの `szp-on` / `szp-off`）、この Mac 固定のパス（`MIMI_NOTION_ROOT`、`Downloads/google-cloud-sdk 2`）、インストーラが追記するブロック（gcloud・Unity CLI・`dotnetup: begin/end`）
+- 理由: gcloud や dotnetup のインストーラは `~/.zshrc` へ直接追記する。リンクにすると、その追記とトークンがそのままリポジトリの差分になる。**トークンは dotfiles に入れない**（`~/.zshrc` に平文で書かれていた。コミットされる前に分けたので、git の履歴には入っていない）
+- `~/.zshrc` が実ファイルになるので、**`~/.zshrc` を直接編集してよいが、共通にしたい設定は `~/dotfiles/.zshrc` へ書く**（`~/.zshrc` だけに書くと別の Mac に届かない）
+- 旧方式（`~/.zshrc` がリンク）からの移行は、初期セットアップの手順のとおり（リンクを外し、`source` の 1 行を足す）。固有の設定は `~/.zshrc` へ手で移す
+- `.tmux.conf` の `source ~/.zshrc` は、この構成でも `~/dotfiles/.zshrc` まで読み込まれる
 
 ### Lazygit (lazygit/config.yml)
 - オレンジ系カラースキーム
@@ -622,7 +639,7 @@ Enter まで一度に押すと、`/` やスキルの補完（Tab・↑↓で選�
 .
 ├── .vimrc                 # Vim 設定（カスタム desert テーマ）
 ├── .tmux.conf             # Tmux 設定（プレフィックス Ctrl-t）
-├── .zshrc                 # Zsh シェル設定
+├── .zshrc                 # Zsh 共通設定（~/.zshrc から source。リンクにしない。固有設定は ~/.zshrc 側）
 ├── claude/                # Claude Code 設定ディレクトリ
 │   ├── CLAUDE.md          # グローバル指示書（~/.claude/ へリンク）
 │   ├── settings.json      # 権限設定・フック

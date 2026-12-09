@@ -19,6 +19,8 @@ TIMEOUT_SEC = 8
 
 
 class CockpitDailyTest(unittest.TestCase):
+    WIDTH = 100
+
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="cpd.", dir="/tmp")
         self.sock = os.path.join(self.dir, "s")
@@ -37,10 +39,11 @@ class CockpitDailyTest(unittest.TestCase):
             AGENT_CALENDAR_ICALBUDDY=os.path.join(self.dir, "fake-icalbuddy"),
             AGENT_CALENDAR_CACHE=os.path.join(self.dir, "calendar-cache.txt"),
         )
+        env.update(self.extra_env())
         os.makedirs(env["AGENT_DAILY_TITLE_DIR"])
         # サーバーは最初のクライアントの環境を引き継ぐ。slot（ダッシュボードを描く）はこの環境で動く
         subprocess.run(
-            ["tmux", "-S", self.sock, "-f", "/dev/null", "new-session", "-d", "-s", "t", "-x", "100", "-y", "30",
+            ["tmux", "-S", self.sock, "-f", "/dev/null", "new-session", "-d", "-s", "t", "-x", str(self.WIDTH), "-y", "30",
              "-n", "cockpit", f"'{SLOT}'"],
             check=True, env=env,
         )
@@ -51,6 +54,10 @@ class CockpitDailyTest(unittest.TestCase):
         # Agent の代わりの pane（別 window）
         self.tmux("new-window", "-d", "-t", "t:", "-n", "work", "cat")
         self.agent = self.tmux("display-message", "-p", "-t", "t:work.0", "#{pane_id}").stdout.strip()
+
+    def extra_env(self):
+        """サーバー(slot)の環境へ足すもの。サブクラスが差し替える。"""
+        return {}
 
     def cleanup(self):
         subprocess.run(["tmux", "-S", self.sock, "kill-server"], capture_output=True)  # 一時ソケットのサーバーだけ
@@ -171,3 +178,100 @@ class CockpitDailyTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CockpitWorkClickTest(CockpitDailyTest):
+    """予定表の「作業」の列のブロックをクリックすると、そのセッションが動いていれば、その Agent を右の枠へ出す。"""
+
+    WIDTH = 160
+    SESSION = "sess-click-1"
+    TITLE = "クリック検証の作業"
+
+    def extra_env(self):
+        now = int(time.time())
+        with open(os.path.join(self.dir, "timeline.json"), "w") as f:
+            json.dump([{"agent": "Claude", "repo": "proj", "title": self.TITLE, "session": self.SESSION, "start": now - 1800, "end": now - 300}], f)
+        self.agents_file = os.path.join(self.dir, "agents.json")
+        with open(self.agents_file, "w") as f:
+            f.write("[]")
+        for name, src in (("fake-timeline", "timeline.json"), ("fake-agents", "agents.json")):
+            path = os.path.join(self.dir, name)
+            with open(path, "w") as f:
+                f.write(f"#!/bin/sh\ncat {os.path.join(self.dir, src)}\n")
+            os.chmod(path, 0o755)
+        return {"AGENT_CALENDAR_TIMELINE_CMD": os.path.join(self.dir, "fake-timeline"),
+                "AGENT_CALENDAR_AGENTS_CMD": os.path.join(self.dir, "fake-agents")}
+
+    def setUp(self):
+        super().setUp()
+        self.tmux("split-window", "-d", "-hb", "-l", "20", "-t", self.slot, "cat")  # sidebar の代わり(左端。slot の幅を削りすぎない)
+        self.sidebar = self.tmux("list-panes", "-t", "t:cockpit", "-F", "#{pane_id}").stdout.split()[0]
+        self.tmux("set-option", "-p", "-t", self.sidebar, "@agent_sidebar", "1")
+        self.cockpit("view", "calendar")
+
+    def run_agent(self, session):
+        with open(self.agents_file, "w") as f:
+            json.dump([{"pane": self.agent, "sessionId": session}], f)
+
+    def block_position(self):
+        """作業のブロックのタイトルの、画面の座標(行・桁。どちらも 1 始まり)。"""
+        import unicodedata
+        screen = self.wait_for(self.slot, self.TITLE)
+        for i, line in enumerate(screen.splitlines()):
+            if self.TITLE in line:
+                head = line[:line.index(self.TITLE)]
+                return i + 1, sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in head) + 1
+        self.fail(screen)
+
+    def click(self, row, col, release=True):
+        self.tmux("send-keys", "-t", self.slot, "-l", f"\033[<0;{col};{row}M" + (f"\033[<0;{col};{row}m" if release else ""))
+
+    def wait_shown(self, expected):
+        deadline = time.time() + TIMEOUT_SEC
+        while time.time() < deadline:
+            if self.shown_option() == expected:
+                return
+            time.sleep(0.2)
+        self.fail(f"@agent_cockpit_shown が {expected!r} になりませんでした(いま {self.shown_option()!r})")
+
+    def test_動いているセッションのブロックをクリックすると_その_Agent_が右の枠に出てフォーカスされる(self):
+        self.run_agent(self.SESSION)
+        row, col = self.block_position()
+        self.click(row, col)
+        self.wait_shown(self.agent)
+        self.assertEqual(self.pane_window(self.agent), "cockpit")
+        self.assertEqual(self.view_option(), "")  # 予定表は解除される
+        self.assertEqual(self.tmux("show-options", "-pqv", "-t", self.sidebar, "@agent_new_pane").stdout.strip(), self.agent)  # sidebar の選択が追従する
+        self.assertEqual(self.tmux("display-message", "-p", "-t", "t:cockpit", "#{pane_id}").stdout.strip(), self.agent)  # フォーカス
+
+    def test_もう動いていないセッションのブロックは_何も出さない(self):
+        self.run_agent("another-session")
+        row, col = self.block_position()
+        self.click(row, col)
+        time.sleep(2)
+        self.assertEqual(self.shown_option(), "")
+        self.assertEqual(self.view_option(), "calendar")
+        self.assertEqual(self.pane_window(self.agent), "work")
+
+    def test_ブロックの外のクリックと_ボタンを離す操作では_何もしない(self):
+        self.run_agent(self.SESSION)
+        row, col = self.block_position()
+        self.click(row, 3)  # 時刻の欄の近く(ブロックの外)
+        self.tmux("send-keys", "-t", self.slot, "-l", f"\033[<0;{col};{row}m")  # 離しただけ
+        self.tmux("send-keys", "-t", self.slot, "-l", f"\033[<64;{col};{row}M")  # ホイール
+        time.sleep(2)
+        self.assertEqual(self.shown_option(), "")
+
+    def test_予定表の間だけマウスを受け取る(self):
+        self.wait_for(self.slot, self.TITLE)
+        self.assertEqual(self.tmux("display-message", "-p", "-t", self.slot, "#{mouse_any_flag}").stdout.strip(), "1")
+        self.cockpit("view", "none")
+        deadline = time.time() + TIMEOUT_SEC
+        while time.time() < deadline and self.tmux("display-message", "-p", "-t", self.slot, "#{mouse_any_flag}").stdout.strip() != "0":
+            time.sleep(0.2)
+        self.assertEqual(self.tmux("display-message", "-p", "-t", self.slot, "#{mouse_any_flag}").stdout.strip(), "0")
+
+
+# 親のテストは、親のクラスで走らせる(ここでは「作業」の列のテストだけ)
+for _name in [n for n in dir(CockpitDailyTest) if n.startswith("test_") and n not in vars(CockpitWorkClickTest)]:
+    setattr(CockpitWorkClickTest, _name, None)
